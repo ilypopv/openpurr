@@ -206,3 +206,86 @@ class TestOllamaProviderStream:
             pytest.raises(OllamaError, match="Unable to connect"),
         ):
             list(provider.generate_stream("p", "s"))
+
+
+# ─── think, num_predict, headers & proxy ──────────────────────────────────────
+
+
+class TestOllamaProductionOptions:
+    @pytest.mark.parametrize("think_value", [False, True, "low", "medium", "high"])
+    def test_think_value_in_payload(self, think_value):
+        provider = OllamaProvider(
+            host="http://localhost:11434", model="m", think=think_value
+        )
+        captured: dict = {}
+
+        def fake_post(url, json, timeout):
+            captured.update(json)
+            return _ok_response()
+
+        with patch("openpurr.providers.ollama.httpx.post", side_effect=fake_post):
+            provider.generate("p", "s")
+
+        assert captured["think"] == think_value
+
+    def test_think_none_omits_key(self):
+        provider = OllamaProvider(host="http://localhost:11434", model="m", think=None)
+        captured: dict = {}
+
+        def fake_post(url, json, timeout):
+            captured.update(json)
+            return _ok_response()
+
+        with patch("openpurr.providers.ollama.httpx.post", side_effect=fake_post):
+            provider.generate("p", "s")
+
+        assert "think" not in captured
+
+    def test_max_output_tokens_maps_to_num_predict(self):
+        provider = OllamaProvider(host="http://localhost:11434", model="m")
+        captured: dict = {}
+
+        def fake_post(url, json, timeout):
+            captured.update(json)
+            return _ok_response()
+
+        with patch("openpurr.providers.ollama.httpx.post", side_effect=fake_post):
+            provider.generate("p", "s", max_output_tokens=512)
+
+        assert captured["options"]["num_predict"] == 512
+
+    def test_custom_headers_passed_to_post(self):
+        provider = OllamaProvider(
+            host="http://localhost:11434",
+            model="m",
+            custom_headers={"X-Token": "abc"},
+        )
+        captured_headers: dict = {}
+
+        def fake_post(url, json, timeout, headers=None):
+            captured_headers.update(headers or {})
+            return _ok_response()
+
+        with patch("openpurr.providers.ollama.httpx.post", side_effect=fake_post):
+            provider.generate("p", "s")
+
+        assert captured_headers == {"X-Token": "abc"}
+
+    def test_proxy_uses_httpx_client(self):
+        provider = OllamaProvider(
+            host="http://localhost:11434",
+            model="m",
+            proxy="http://proxy.local:8080",
+        )
+        mock_client = MagicMock()
+        mock_client.__enter__.return_value = mock_client
+        mock_client.__exit__.return_value = False
+        mock_client.post.return_value = _ok_response("via proxy")
+
+        with patch(
+            "openpurr.providers.ollama.httpx.Client", return_value=mock_client
+        ) as client_cls:
+            result = provider.generate("p", "s")
+
+        assert result == "via proxy"
+        client_cls.assert_called_once_with(proxy="http://proxy.local:8080", timeout=300.0)

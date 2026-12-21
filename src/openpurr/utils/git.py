@@ -6,8 +6,14 @@ rename detection via ``git diff --name-status``.
 
 from __future__ import annotations
 
+import fnmatch
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+
+GLOBAL_IGNORE_PATH = Path.home() / ".openpurrignore"
+LOCAL_IGNORE_NAME = ".openpurrignore"
 
 EXCLUDED_PATTERNS: tuple[str, ...] = (
     ".lock",
@@ -67,21 +73,139 @@ def _run_git(args: list[str]) -> str:
         raise GitError(f"git command failed: {' '.join(args)}\n{exc.stderr}") from exc
 
 
-def _is_excluded(path: str) -> bool:
+def _read_ignore_file(path: Path) -> list[str]:
+    """Read non-empty, non-comment patterns from an ignore file.
+
+    Args:
+        path: Path to a ``.openpurrignore`` file.
+
+    Returns:
+        List of stripped pattern strings; empty list if the file does not
+        exist or cannot be read.
+    """
+    try:
+        if not path.is_file():
+            return []
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    return [
+        stripped
+        for line in lines
+        if (stripped := line.strip()) and not stripped.startswith("#")
+    ]
+
+
+def load_ignore_patterns(repo_root: Path | None = None) -> list[str]:
+    """Load ignore patterns from global and repository ``.openpurrignore`` files.
+
+    Global patterns from ``~/.openpurrignore`` are combined with repository
+    patterns from ``<repo-root>/.openpurrignore``.
+
+    Args:
+        repo_root: Optional repository root path. If ``None``, resolved via
+            :func:`get_repo_root` (ignoring :class:`GitError`).
+
+    Returns:
+        Combined list of ignore patterns.
+    """
+    patterns = _read_ignore_file(GLOBAL_IGNORE_PATH)
+    root = repo_root
+    if root is None:
+        try:
+            root = Path(get_repo_root())
+        except GitError:
+            root = None
+    if root is not None:
+        local_ignore = root / LOCAL_IGNORE_NAME
+        try:
+            same_file = local_ignore.resolve() == GLOBAL_IGNORE_PATH.resolve()
+        except OSError:
+            same_file = False
+        if not same_file:
+            patterns.extend(_read_ignore_file(local_ignore))
+    return patterns
+
+
+def _matches_ignore_pattern(path: str, pattern: str) -> bool:
+    """Check whether a repo-relative path matches a single ignore pattern.
+
+    Supports gitignore-style comments, directory prefixes (``dist/``),
+    root-anchored paths (``/docs/api/``), leading ``**/``, and shell globs
+    (``*.generated.ts``).
+
+    Args:
+        path: Repo-relative file path using forward slashes.
+        pattern: Pattern line from ``.openpurrignore``.
+
+    Returns:
+        True if ``path`` matches ``pattern``, False otherwise.
+    """
+    pat = pattern.strip()
+    if not pat or pat.startswith("#"):
+        return False
+    norm_path = path.replace("\\", "/").lstrip("./")
+    anchored = pat.startswith("/")
+    if anchored:
+        pat = pat.lstrip("/")
+    else:
+        pat = pat.removeprefix("./")
+
+    if pat.endswith("/"):
+        dir_pat = pat.rstrip("/")
+        if not dir_pat:
+            return False
+        if anchored:
+            return norm_path == dir_pat or norm_path.startswith(f"{dir_pat}/")
+        return (
+            norm_path == dir_pat
+            or norm_path.startswith(f"{dir_pat}/")
+            or f"/{dir_pat}/" in f"/{norm_path}"
+        )
+
+    if pat.startswith("**/"):
+        sub = pat[3:]
+        parts = norm_path.split("/")
+        return any(
+            fnmatch.fnmatch("/".join(parts[i:]), sub) for i in range(len(parts))
+        )
+
+    if "/" not in pat and not anchored:
+        name = PurePosixPath(norm_path).name
+        return fnmatch.fnmatch(name, pat) or fnmatch.fnmatch(norm_path, pat)
+
+    if fnmatch.fnmatch(norm_path, pat):
+        return True
+    if not anchored:
+        parts = norm_path.split("/")
+        return any(
+            fnmatch.fnmatch("/".join(parts[i:]), pat) for i in range(1, len(parts))
+        )
+    return False
+
+
+def _is_excluded(path: str, ignore_patterns: Sequence[str] = ()) -> bool:
     """Check whether a path should be excluded from diffs.
 
-    Uses substring matching against :data:`EXCLUDED_PATTERNS`.
+    Checks built-in :data:`EXCLUDED_PATTERNS` (substring match) as well as
+    any custom patterns loaded from ``.openpurrignore``.
 
     Args:
         path: File path to test.
+        ignore_patterns: Optional extra glob/path patterns from
+            ``.openpurrignore``.
 
     Returns:
         True if the path matches any excluded pattern, False otherwise.
     """
-    return any(p in path for p in EXCLUDED_PATTERNS)
+    if any(p in path for p in EXCLUDED_PATTERNS):
+        return True
+    return any(_matches_ignore_pattern(path, pat) for pat in ignore_patterns)
 
 
-def _parse_name_status(output: str) -> tuple[list[str], list[str]]:
+def _parse_name_status(
+    output: str, ignore_patterns: Sequence[str] = ()
+) -> tuple[list[str], list[str]]:
     """Parse ``git diff --name-status`` output.
 
     Preserves rename detection: for ``R``/``C`` entries both old and new
@@ -90,6 +214,8 @@ def _parse_name_status(output: str) -> tuple[list[str], list[str]]:
 
     Args:
         output: Raw stdout from ``git diff --name-status``.
+        ignore_patterns: Optional extra ignore patterns from
+            ``.openpurrignore``.
 
     Returns:
         A tuple ``(changed_files, diff_paths)`` where ``changed_files`` is
@@ -110,7 +236,7 @@ def _parse_name_status(output: str) -> tuple[list[str], list[str]]:
             parts = line.split("\t")
             # parts[0] is status like "M", "A", "R100", "C75"; remaining are paths
             paths = parts[1:] if len(parts) > 1 else []
-        filtered = [p for p in paths if p and not _is_excluded(p)]
+        filtered = [p for p in paths if p and not _is_excluded(p, ignore_patterns)]
         if not filtered:
             continue
         diff_paths.extend(filtered)
@@ -121,7 +247,9 @@ def _parse_name_status(output: str) -> tuple[list[str], list[str]]:
     return changed_files, diff_paths
 
 
-def get_diff(base: str) -> GitDiffResult:
+def get_diff(
+    base: str, ignore_patterns: Sequence[str] | None = None
+) -> GitDiffResult:
     """Get the diff between a base branch and HEAD.
 
     Uses three-dot ``base...HEAD`` semantics and filters excluded files.
@@ -130,6 +258,8 @@ def get_diff(base: str) -> GitDiffResult:
 
     Args:
         base: Base branch or ref to diff against (e.g. ``"main"``).
+        ignore_patterns: Optional custom ignore patterns. If ``None``,
+            automatically loaded via :func:`load_ignore_patterns`.
 
     Returns:
         A :class:`GitDiffResult` with the filtered diff and file list.
@@ -137,19 +267,26 @@ def get_diff(base: str) -> GitDiffResult:
     Raises:
         GitError: If any git command fails.
     """
+    patterns = (
+        load_ignore_patterns() if ignore_patterns is None else list(ignore_patterns)
+    )
     output = _run_git(["diff", "--name-status", f"{base}...HEAD"])
-    changed_files, diff_paths = _parse_name_status(output)
+    changed_files, diff_paths = _parse_name_status(output, patterns)
     if not changed_files:
         return GitDiffResult(diff="", changed_files=[])
     diff = _run_git(["diff", f"{base}...HEAD", "--", *diff_paths])
     return GitDiffResult(diff=diff, changed_files=changed_files)
 
 
-def get_recent_commits_diff(commits: int) -> GitDiffResult:
+def get_recent_commits_diff(
+    commits: int, ignore_patterns: Sequence[str] | None = None
+) -> GitDiffResult:
     """Get the diff for the last N commits.
 
     Args:
         commits: Number of recent commits to include (HEAD~N..HEAD).
+        ignore_patterns: Optional custom ignore patterns. If ``None``,
+            automatically loaded via :func:`load_ignore_patterns`.
 
     Returns:
         A :class:`GitDiffResult` with the filtered diff and file list.
@@ -159,9 +296,12 @@ def get_recent_commits_diff(commits: int) -> GitDiffResult:
         ValueError: If ``commits`` is not a positive integer (propagated
             from git as a :class:`GitError`).
     """
+    patterns = (
+        load_ignore_patterns() if ignore_patterns is None else list(ignore_patterns)
+    )
     ref = f"HEAD~{commits}"
     output = _run_git(["diff", "--name-status", ref, "HEAD"])
-    changed_files, diff_paths = _parse_name_status(output)
+    changed_files, diff_paths = _parse_name_status(output, patterns)
     if not changed_files:
         return GitDiffResult(diff="", changed_files=[])
     diff = _run_git(["diff", ref, "HEAD", "--", *diff_paths])

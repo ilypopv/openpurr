@@ -28,9 +28,19 @@ def build_provider(config: Config) -> BaseLLMProvider:
         ValueError: If the provider key is not supported.
     """
     provider = config.llm_provider
+    timeout = config.llm_timeout
+    proxy = config.llm_proxy
+    custom_headers = config.llm_custom_headers
 
     if provider == "ollama":
-        return OllamaProvider(host=config.llm_host, model=config.llm_model)
+        return OllamaProvider(
+            host=config.llm_host,
+            model=config.llm_model,
+            timeout=timeout,
+            think=config.llm_ollama_think,
+            proxy=proxy,
+            custom_headers=custom_headers,
+        )
 
     if provider in OPENAI_COMPATIBLE_PROVIDERS:
         from openpurr.providers.openai import OpenAICompatibleProvider
@@ -40,12 +50,22 @@ def build_provider(config: Config) -> BaseLLMProvider:
             api_key=config.llm_api_key,
             model=config.llm_model,
             base_url=base_url,
+            reasoning_effort=config.llm_reasoning_effort,
+            timeout=timeout,
+            proxy=proxy,
+            custom_headers=custom_headers,
         )
 
     if provider == "anthropic":
         from openpurr.providers.anthropic import AnthropicProvider
 
-        return AnthropicProvider(api_key=config.llm_api_key, model=config.llm_model)
+        return AnthropicProvider(
+            api_key=config.llm_api_key,
+            model=config.llm_model,
+            timeout=timeout,
+            proxy=proxy,
+            custom_headers=custom_headers,
+        )
 
     raise ValueError(
         f"Unsupported LLM provider: '{provider}'. "

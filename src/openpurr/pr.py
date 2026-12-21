@@ -9,6 +9,7 @@ from rich.console import Console
 
 from openpurr.config import Config, language_name
 from openpurr.llm import build_provider
+from openpurr.providers.base import ProviderError
 from openpurr.utils import git
 
 console = Console()
@@ -232,6 +233,52 @@ INIT_SYSTEM_PROMPT = _init_system_prompt("en")
 REVIEW_SYSTEM_PROMPT = _review_system_prompt("en")
 
 
+def estimate_tokens(text: str) -> int:
+    """Estimate token count for a text string using a ~4 chars/token heuristic.
+
+    Args:
+        text: Input string to estimate.
+
+    Returns:
+        Approximate token count (0 for empty text, otherwise at least 1).
+    """
+    if not text:
+        return 0
+    return max(1, len(text) // 4)
+
+
+def _truncate_diff(
+    diff: str, max_input_tokens: int, system_prompt: str
+) -> tuple[str, bool]:
+    """Truncate a git diff to fit within ``max_input_tokens`` if configured.
+
+    Args:
+        diff: Raw unified diff text.
+        max_input_tokens: Configured input token budget. ``<= 0`` disables
+            truncation.
+        system_prompt: System prompt text whose estimated tokens are reserved
+            from the budget.
+
+    Returns:
+        Tuple ``(diff_text, was_truncated)``.
+    """
+    if max_input_tokens <= 0:
+        return diff, False
+    budget_tokens = max(1, max_input_tokens - estimate_tokens(system_prompt))
+    if estimate_tokens(diff) <= budget_tokens:
+        return diff, False
+    max_chars = budget_tokens * 4
+    cut = diff[:max_chars]
+    last_nl = cut.rfind("\n")
+    if last_nl > max_chars // 2:
+        cut = cut[:last_nl]
+    notice = (
+        f"\n\n[... diff truncated to fit ~{max_input_tokens} input tokens; "
+        "raise OPO_TOKENS_MAX_INPUT or add noisy files to .openpurrignore ...]"
+    )
+    return cut + notice, True
+
+
 def _format_diff_prompt(diff: str) -> str:
     """Wrap a raw unified diff with an explicit legend for the LLM.
 
@@ -366,18 +413,33 @@ def run_init(
                 )
                 repo_template = repo_template[:MAX_TEMPLATE_CHARS]
 
-    provider = build_provider(config)
-
-    with console.status(
-        "[bold green]Generating PR title and description...[/bold green]"
-    ):
-        output = provider.generate(
-            prompt=_format_diff_prompt(diff_result.diff),
-            system_prompt=config.custom_init_prompt
-            or _init_system_prompt(config.llm_language, repo_template),
-            temperature=config.llm_temperature,
-            keep_alive=config.llm_keep_alive,
+    system_prompt = config.custom_init_prompt or _init_system_prompt(
+        config.llm_language, repo_template
+    )
+    diff_text, was_truncated = _truncate_diff(
+        diff_result.diff, config.tokens_max_input, system_prompt
+    )
+    if was_truncated:
+        console.print(
+            f"[yellow]Diff exceeded OPO_TOKENS_MAX_INPUT ({config.tokens_max_input}) "
+            "— truncated. Adjust tokens_max_input or add patterns to .openpurrignore.[/yellow]"
         )
+
+    try:
+        provider = build_provider(config)
+        with console.status(
+            "[bold green]Generating PR title and description...[/bold green]"
+        ):
+            output = provider.generate(
+                prompt=_format_diff_prompt(diff_text),
+                system_prompt=system_prompt,
+                temperature=config.llm_temperature,
+                keep_alive=config.llm_keep_alive,
+                max_output_tokens=config.tokens_max_output or None,
+            )
+    except (ProviderError, ValueError) as exc:
+        console.print(f"[bold red]Provider error:[/bold red] {exc}")
+        raise SystemExit(1) from exc
 
     console.print()
     console.print(
@@ -421,16 +483,31 @@ def run_review(commits: int, config: Config) -> None:
 
     console.print(f"[dim]{len(diff_result.changed_files)} file(s) changed.[/dim]")
 
-    provider = build_provider(config)
-
-    with console.status("[bold green]Generating review summary...[/bold green]"):
-        output = provider.generate(
-            prompt=_format_diff_prompt(diff_result.diff),
-            system_prompt=config.custom_review_prompt
-            or _review_system_prompt(config.llm_language),
-            temperature=config.llm_temperature,
-            keep_alive=config.llm_keep_alive,
+    system_prompt = config.custom_review_prompt or _review_system_prompt(
+        config.llm_language
+    )
+    diff_text, was_truncated = _truncate_diff(
+        diff_result.diff, config.tokens_max_input, system_prompt
+    )
+    if was_truncated:
+        console.print(
+            f"[yellow]Diff exceeded OPO_TOKENS_MAX_INPUT ({config.tokens_max_input}) "
+            "— truncated. Adjust tokens_max_input or add patterns to .openpurrignore.[/yellow]"
         )
+
+    try:
+        provider = build_provider(config)
+        with console.status("[bold green]Generating review summary...[/bold green]"):
+            output = provider.generate(
+                prompt=_format_diff_prompt(diff_text),
+                system_prompt=system_prompt,
+                temperature=config.llm_temperature,
+                keep_alive=config.llm_keep_alive,
+                max_output_tokens=config.tokens_max_output or None,
+            )
+    except (ProviderError, ValueError) as exc:
+        console.print(f"[bold red]Provider error:[/bold red] {exc}")
+        raise SystemExit(1) from exc
 
     console.print()
     console.print(_strip_thinking(output))

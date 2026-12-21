@@ -235,3 +235,60 @@ class TestRepoTemplate:
         text = "Let me think.\nfeat(x): add y\n\n## Why\nz"
         assert pr._strip_thinking(text, anchor_on_title=True).startswith("feat(x)")
         assert pr._strip_thinking(text).startswith("Let me think")
+
+
+class TestTokenLimitsAndErrorHandling:
+    def test_truncate_diff_disabled_when_zero(self):
+        diff = "a" * 10000
+        out, truncated = pr._truncate_diff(diff, 0, "sys")
+        assert out == diff
+        assert truncated is False
+
+    def test_truncate_diff_truncates_when_over_budget(self):
+        diff = "\n".join(f"+line {i}" for i in range(200))
+        out, truncated = pr._truncate_diff(diff, 100, "short sys")
+        assert truncated is True
+        assert "diff truncated" in out
+        assert len(out) < len(diff)
+
+    def test_run_init_passes_max_output_tokens(self):
+        fake_provider = MagicMock()
+        fake_provider.generate.return_value = "feat: x\n\n## 📝 Summary\nbody"
+        cfg = Config(
+            {
+                **DEFAULT_CONFIG,
+                "OPO_MODEL": "m",
+                "OPO_PR_TEMPLATE": "off",
+                "OPO_TOKENS_MAX_OUTPUT": "777",
+            },
+            prompts={},
+        )
+        with (
+            patch.object(
+                pr.git,
+                "get_diff",
+                return_value=GitDiffResult(diff="diff", changed_files=["a.py"]),
+            ),
+            patch.object(pr, "build_provider", return_value=fake_provider),
+        ):
+            pr.run_init(base="main", config=cfg)
+        assert fake_provider.generate.call_args.kwargs["max_output_tokens"] == 777
+
+    def test_run_init_catches_provider_error_cleanly(self):
+        import pytest
+
+        from openpurr.providers.ollama import OllamaError
+
+        fake_provider = MagicMock()
+        fake_provider.generate.side_effect = OllamaError("connection refused")
+        with (
+            patch.object(
+                pr.git,
+                "get_diff",
+                return_value=GitDiffResult(diff="diff", changed_files=["a.py"]),
+            ),
+            patch.object(pr, "build_provider", return_value=fake_provider),
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            pr.run_init(base="main", config=_cfg())
+        assert exc_info.value.code == 1

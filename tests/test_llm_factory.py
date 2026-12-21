@@ -152,3 +152,41 @@ class TestCredentialWiring:
             )
         )
         assert p.model == "claude-opus-4-8"
+
+
+class TestProductionWiring:
+    def test_ollama_think_and_network_options_wired(self):
+        cfg = Config(
+            {
+                **DEFAULT_CONFIG,
+                "OPO_PROVIDER": "ollama",
+                "OPO_MODEL": "qwen3:8b",
+                "OPO_OLLAMA_THINK": "true",
+                "OPO_TIMEOUT": "120",
+                "OPO_PROXY": "http://proxy:8080",
+                "OPO_API_CUSTOM_HEADERS": '{"X-Test": "1"}',
+            }
+        )
+        p = build_provider(cfg)
+        assert isinstance(p, OllamaProvider)
+        assert p.think is True
+        assert p.timeout == 120.0
+        assert p.proxy == "http://proxy:8080"
+        assert p.custom_headers == {"X-Test": "1"}
+
+    def test_openai_reasoning_effort_and_network_options_wired(self):
+        cfg = Config(
+            {
+                **DEFAULT_CONFIG,
+                "OPO_PROVIDER": "openai",
+                "OPO_HOST": "http://localhost:11434/v1",
+                "OPO_MODEL": "qwen3:8b",
+                "OPO_REASONING_EFFORT": "none",
+                "OPO_TIMEOUT": "60",
+            }
+        )
+        p = build_provider(cfg)
+        assert isinstance(p, OpenAICompatibleProvider)
+        assert p._reasoning_effort == "none"
+        assert p._base_url == "http://localhost:11434/v1"
+        assert p._timeout == 60.0
