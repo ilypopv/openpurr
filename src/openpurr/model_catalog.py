@@ -30,27 +30,47 @@ _NON_CHAT_DENYLIST = (
 )
 
 
-def _list_ollama(host: str | None) -> list[str]:
+def _list_ollama(
+    host: str | None,
+    proxy: str | None = None,
+    custom_headers: dict[str, str] | None = None,
+) -> list[str]:
     """List models available on an Ollama server.
 
     Args:
         host: Base URL of the Ollama server. Defaults to
             ``http://localhost:11434`` when ``None``.
+        proxy: Optional proxy URL for the HTTP request.
+        custom_headers: Optional extra HTTP headers.
 
     Returns:
         List of model names. Empty list on any error or if the server is
         unreachable.
     """
     base = host or "http://localhost:11434"
+    url = f"{base.rstrip('/')}/api/tags"
+    req_kwargs: dict = {"timeout": 5.0}
+    if custom_headers:
+        req_kwargs["headers"] = custom_headers
     try:
-        r = httpx.get(f"{base.rstrip('/')}/api/tags", timeout=5.0)
+        if proxy:
+            with httpx.Client(proxy=proxy, timeout=5.0) as client:
+                r = client.get(url, **req_kwargs)
+        else:
+            r = httpx.get(url, **req_kwargs)
         r.raise_for_status()
         return [m["name"] for m in r.json().get("models", [])]
     except Exception:  # noqa: BLE001 - never block callers on a flaky provider
         return []
 
 
-def _list_openai_compatible(provider: str, api_key: str, host: str | None) -> list[str]:
+def _list_openai_compatible(
+    provider: str,
+    api_key: str,
+    host: str | None,
+    proxy: str | None = None,
+    custom_headers: dict[str, str] | None = None,
+) -> list[str]:
     """List models for an OpenAI-compatible provider.
 
     Args:
@@ -59,6 +79,8 @@ def _list_openai_compatible(provider: str, api_key: str, host: str | None) -> li
         api_key: API key for the provider. ``"not-needed"`` is substituted
             when empty.
         host: Optional base URL override.
+        proxy: Optional proxy URL for the HTTP request.
+        custom_headers: Optional extra HTTP headers.
 
     Returns:
         List of model identifiers sorted by creation time descending, filtered
@@ -69,7 +91,15 @@ def _list_openai_compatible(provider: str, api_key: str, host: str | None) -> li
         from openai import OpenAI
 
         base_url = resolve_base_url(provider, host)
-        client = OpenAI(api_key=api_key or "not-needed", base_url=base_url)
+        kwargs: dict = {
+            "api_key": api_key or "not-needed",
+            "base_url": base_url,
+        }
+        if custom_headers:
+            kwargs["default_headers"] = custom_headers
+        if proxy:
+            kwargs["http_client"] = httpx.Client(proxy=proxy, timeout=10.0)
+        client = OpenAI(**kwargs)
         models = list(client.models.list())
     except Exception:  # noqa: BLE001 - never block callers on a flaky provider
         return []
@@ -83,11 +113,17 @@ def _list_openai_compatible(provider: str, api_key: str, host: str | None) -> li
     return names
 
 
-def _list_anthropic(api_key: str) -> list[str]:
+def _list_anthropic(
+    api_key: str,
+    proxy: str | None = None,
+    custom_headers: dict[str, str] | None = None,
+) -> list[str]:
     """List models available via the Anthropic API.
 
     Args:
         api_key: Anthropic API key.
+        proxy: Optional proxy URL for the HTTP request.
+        custom_headers: Optional extra HTTP headers.
 
     Returns:
         List of model identifiers sorted by creation time descending. Empty
@@ -96,7 +132,12 @@ def _list_anthropic(api_key: str) -> list[str]:
     try:
         import anthropic
 
-        client = anthropic.Anthropic(api_key=api_key)
+        kwargs: dict = {"api_key": api_key}
+        if custom_headers:
+            kwargs["default_headers"] = custom_headers
+        if proxy:
+            kwargs["http_client"] = httpx.Client(proxy=proxy, timeout=10.0)
+        client = anthropic.Anthropic(**kwargs)
         models = list(client.models.list())
     except Exception:  # noqa: BLE001 - never block callers on a flaky provider
         return []
@@ -105,15 +146,30 @@ def _list_anthropic(api_key: str) -> list[str]:
     return [m.id for m in models]
 
 
-def _list_openrouter() -> list[str]:
+def _list_openrouter(
+    proxy: str | None = None,
+    custom_headers: dict[str, str] | None = None,
+) -> list[str]:
     """List models available via the OpenRouter API.
+
+    Args:
+        proxy: Optional proxy URL for the HTTP request.
+        custom_headers: Optional extra HTTP headers.
 
     Returns:
         List of model identifiers sorted by creation time descending. Empty
         list on any error.
     """
+    url = f"{PROVIDER_BASE_URLS['openrouter']}/models"
+    req_kwargs: dict = {"timeout": 5.0}
+    if custom_headers:
+        req_kwargs["headers"] = custom_headers
     try:
-        r = httpx.get(f"{PROVIDER_BASE_URLS['openrouter']}/models", timeout=5.0)
+        if proxy:
+            with httpx.Client(proxy=proxy, timeout=5.0) as client:
+                r = client.get(url, **req_kwargs)
+        else:
+            r = httpx.get(url, **req_kwargs)
         r.raise_for_status()
         entries = r.json().get("data", [])
     except Exception:  # noqa: BLE001 - never block callers on a flaky provider
@@ -123,7 +179,13 @@ def _list_openrouter() -> list[str]:
     return [m["id"] for m in entries if "id" in m]
 
 
-def list_models(provider: str, api_key: str = "", host: str | None = None) -> list[str]:
+def list_models(
+    provider: str,
+    api_key: str = "",
+    host: str | None = None,
+    proxy: str | None = None,
+    custom_headers: dict[str, str] | None = None,
+) -> list[str]:
     """Fetch the live list of model names for a provider.
 
     This function never raises; all provider errors are swallowed and result
@@ -136,17 +198,21 @@ def list_models(provider: str, api_key: str = "", host: str | None = None) -> li
         api_key: API key for authenticated providers. Ignored for local
             providers.
         host: Optional base URL / host override.
+        proxy: Optional proxy URL for HTTP requests.
+        custom_headers: Optional extra HTTP headers.
 
     Returns:
         List of model names/identifiers. Empty list if the provider is
         unknown or the request fails.
     """
     if provider == "ollama":
-        return _list_ollama(host)
+        return _list_ollama(host, proxy=proxy, custom_headers=custom_headers)
     if provider == "anthropic":
-        return _list_anthropic(api_key)
+        return _list_anthropic(api_key, proxy=proxy, custom_headers=custom_headers)
     if provider == "openrouter":
-        return _list_openrouter()
+        return _list_openrouter(proxy=proxy, custom_headers=custom_headers)
     if provider in ("openai", "gemini", "deepseek", "llamacpp", "mlx"):
-        return _list_openai_compatible(provider, api_key, host)
+        return _list_openai_compatible(
+            provider, api_key, host, proxy=proxy, custom_headers=custom_headers
+        )
     return []

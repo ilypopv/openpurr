@@ -1,6 +1,6 @@
 [project]
 name = "openpurr"
-version = "0.9.4"
+version = "0.10.0"
 description = "CLI tool to generate PR titles, descriptions, and post-review change summaries using a local or cloud LLM."
 readme = { file = "README.md", content-type = "text/markdown" }
 license = { text = "MIT" }
@@ -31,7 +31,12 @@ build-backend = "hatchling.build"
 packages = ["src/openpurr"]
 
 [dependency-groups]
-dev = ["pytest>=8.0.0"]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.15.0",
+    "ty>=1.0.0",
+    "pydocstyle>=6.3.0",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

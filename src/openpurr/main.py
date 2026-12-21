@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as pkg_version
+
 import typer
 from rich.console import Console
 from rich.table import Table
@@ -16,6 +19,7 @@ from openpurr.config import (
     get_config_value,
     is_first_run,
     load_config,
+    load_config_sources,
     load_prompts,
     set_config_value,
 )
@@ -66,6 +70,25 @@ def _ensure_config() -> None:
             raise SystemExit(1)
 
 
+def _version_callback(show_version: bool) -> None:
+    """Print the installed openpurr version and exit.
+
+    Args:
+        show_version: Flag passed by Typer when ``--version`` / ``-V`` is used.
+
+    Raises:
+        typer.Exit: Always exits cleanly after printing the version.
+    """
+    if not show_version:
+        return
+    try:
+        ver = pkg_version("openpurr")
+    except PackageNotFoundError:
+        ver = "dev"
+    console.print(f"openpurr {ver}")
+    raise typer.Exit()
+
+
 # ─── Default action: generate PR description ─────────────────────────────────
 
 
@@ -81,6 +104,14 @@ def main(
         "-t",
         help="PR template: auto, off, a file path, or a repo template name.",
     ),
+    version: bool = typer.Option(
+        False,
+        "--version",
+        "-V",
+        callback=_version_callback,
+        is_eager=True,
+        help="Show openpurr version and exit.",
+    ),
 ) -> None:
     """Generate PR title and description from the current diff.
 
@@ -93,6 +124,7 @@ def main(
             configured ``base``.
         template: Optional PR template spec overriding the configured
             ``pr_template``.
+        version: Eager flag that prints the version and exits.
     """
     if ctx.invoked_subcommand is not None:
         return
@@ -154,7 +186,11 @@ def models(
     target = provider or cfg.llm_provider
 
     names = model_catalog.list_models(
-        target, api_key=cfg.llm_api_key, host=cfg.llm_host
+        target,
+        api_key=cfg.llm_api_key,
+        host=cfg.llm_host,
+        proxy=cfg.llm_proxy,
+        custom_headers=cfg.llm_custom_headers,
     )
     if not names:
         console.print(
@@ -178,14 +214,17 @@ def config_describe() -> None:
     """Show all configuration keys with descriptions and current values.
 
     Renders a table of short keys, current values (masked for ``api_key``),
-    and descriptions, plus any active custom prompt overrides.
+    active source layers, and descriptions, plus any active custom prompt
+    overrides.
     """
     data = load_config()
+    sources = load_config_sources()
     table = Table(
         title="openpurr configuration", show_header=True, header_style="bold cyan"
     )
     table.add_column("Key", style="bold", no_wrap=True)
     table.add_column("Current Value", style="green")
+    table.add_column("Source", style="dim", no_wrap=True)
     table.add_column("Description")
 
     for short_key, description in CONFIG_DESCRIPTIONS.items():
@@ -193,7 +232,7 @@ def config_describe() -> None:
         value = str(data.get(env_key, ""))
         if short_key == "api_key" and value:
             value = value[:4] + "…" + value[-4:] if len(value) > 8 else "****"
-        table.add_row(short_key, value, description)
+        table.add_row(short_key, value, sources.get(env_key, "default"), description)
 
     console.print(table)
 
@@ -237,21 +276,45 @@ def config_get(
 
 @config_app.command("set")
 def config_set(
-    key: str = typer.Argument(..., help="Config key, e.g. model"),
-    value: str = typer.Argument(..., help="New value to set"),
+    key: str = typer.Argument(
+        ..., help="Config key (e.g. model) or KEY=VALUE pair."
+    ),
+    value: str | None = typer.Argument(
+        None, help="New value to set (omit when using KEY=VALUE)."
+    ),
+    local: bool = typer.Option(
+        False,
+        "--local",
+        "-l",
+        help="Write to repository-local .openpurr instead of ~/.openpurr.",
+    ),
 ) -> None:
-    """Update a configuration key in ~/.openpurr.
+    """Update a configuration key in ~/.openpurr (or repo-local .openpurr).
+
+    Supports both ``opo config set key value`` and ``opo config set KEY=VALUE``.
 
     Args:
-        key: Short config key (e.g. ``"model"``).
-        value: New value to persist.
+        key: Short config key (e.g. ``"model"``), ``OPO_*`` key, or a
+            ``KEY=VALUE`` pair.
+        value: New value to persist. When omitted, ``key`` must contain ``=``.
+        local: When True, persist to the repository-local ``.openpurr`` file.
 
     Raises:
-        SystemExit: If the key is unknown.
+        SystemExit: If the key is unknown, value is missing, or validation fails.
     """
+    if value is None:
+        if "=" not in key:
+            console.print(
+                "[red]Missing value. Use 'opo config set <key> <value>' "
+                "or 'opo config set <key>=<value>'.[/red]"
+            )
+            raise SystemExit(1)
+        key, _, value = key.partition("=")
+    key = key.strip()
     try:
-        set_config_value(key, value)
-        console.print(f"[green]Set[/green] [bold]{key}[/bold] = {value}")
+        target = set_config_value(key, value, local=local)
+        scope = f" ({target})" if local else ""
+        console.print(f"[green]Set[/green] [bold]{key}[/bold] = {value}{scope}")
     except ValueError as exc:
         console.print(f"[red]{exc}[/red]")
         raise SystemExit(1)

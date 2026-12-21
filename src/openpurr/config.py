@@ -9,11 +9,19 @@ parsing entirely so prompt text can contain ``=``, brackets, anything.
 
 from __future__ import annotations
 
+import json
+import os
 import re
 from pathlib import Path
 from typing import Any
 
 CONFIG_PATH = Path.home() / ".openpurr"
+LOCAL_CONFIG_NAME = ".openpurr"
+
+OLLAMA_THINK_LEVELS = frozenset({"low", "medium", "high"})
+REASONING_EFFORT_LEVELS = frozenset(
+    {"none", "minimal", "low", "medium", "high", "xhigh"}
+)
 
 DEFAULT_CONFIG: dict[str, str] = {
     "OPO_PROVIDER": "ollama",
@@ -22,6 +30,13 @@ DEFAULT_CONFIG: dict[str, str] = {
     "OPO_HOST": "http://localhost:11434",
     "OPO_TEMPERATURE": "0.0",
     "OPO_KEEP_ALIVE": "5m",
+    "OPO_OLLAMA_THINK": "false",
+    "OPO_REASONING_EFFORT": "",
+    "OPO_TOKENS_MAX_INPUT": "0",
+    "OPO_TOKENS_MAX_OUTPUT": "0",
+    "OPO_TIMEOUT": "300",
+    "OPO_PROXY": "",
+    "OPO_API_CUSTOM_HEADERS": "",
     "OPO_BASE": "main",
     "OPO_LANGUAGE": "en",
     "OPO_TITLE_TEMPLATE": "$title",
@@ -36,6 +51,13 @@ SHORT_KEY_MAP: dict[str, str] = {
     "host": "OPO_HOST",
     "temperature": "OPO_TEMPERATURE",
     "keep_alive": "OPO_KEEP_ALIVE",
+    "ollama_think": "OPO_OLLAMA_THINK",
+    "reasoning_effort": "OPO_REASONING_EFFORT",
+    "tokens_max_input": "OPO_TOKENS_MAX_INPUT",
+    "tokens_max_output": "OPO_TOKENS_MAX_OUTPUT",
+    "timeout": "OPO_TIMEOUT",
+    "proxy": "OPO_PROXY",
+    "api_custom_headers": "OPO_API_CUSTOM_HEADERS",
     "base": "OPO_BASE",
     "language": "OPO_LANGUAGE",
     "title_template": "OPO_TITLE_TEMPLATE",
@@ -49,6 +71,13 @@ CONFIG_DESCRIPTIONS: dict[str, str] = {
     "host": "Base URL — Ollama default is http://localhost:11434; custom endpoint for other providers",
     "temperature": "Sampling temperature: 0.0 = deterministic",
     "keep_alive": "Ollama VRAM keep-alive duration — 0s = unload immediately, 5m = keep 5 min",
+    "ollama_think": "Ollama native /api/generate thinking mode — false | true | low | medium | high | auto (empty = omit)",
+    "reasoning_effort": "OpenAI-compatible reasoning_effort (incl. Ollama /v1) — empty (omit) | none | minimal | low | medium | high | xhigh",
+    "tokens_max_input": "Approximate max input tokens for diff (0 = unlimited)",
+    "tokens_max_output": "Max output tokens for completions (0 = provider default)",
+    "timeout": "HTTP request timeout in seconds (> 0, default 300)",
+    "proxy": "Optional HTTP/HTTPS/SOCKS proxy URL for LLM API requests",
+    "api_custom_headers": "Optional JSON object of extra HTTP headers for LLM API requests",
     "base": "Default base branch to diff against (main, master, …)",
     "language": "Output language for generated PR text (ISO 639-1 code, e.g. en, ru, es, fr, de, ja, zh)",
     "title_template": "PR title template — $title is replaced by the generated title (e.g. '[PROJ-1] $title')",
@@ -134,14 +163,217 @@ def resolve_base_url(provider: str, host: str | None) -> str | None:
     return PROVIDER_BASE_URLS.get(provider)
 
 
+def parse_ollama_think(raw: str) -> bool | str | None:
+    """Parse ``OPO_OLLAMA_THINK`` into a value for Ollama's ``think`` field.
+
+    Args:
+        raw: Raw configuration string.
+
+    Returns:
+        ``False`` or ``True`` for boolean toggles, ``"low"``/``"medium"``/
+        ``"high"`` for effort-capable models, or ``None`` when empty/``auto``
+        (meaning omit the ``think`` field and let Ollama use the model default).
+
+    Raises:
+        ValueError: If ``raw`` is not a recognized thinking mode.
+    """
+    value = raw.strip().lower()
+    if value in ("", "auto"):
+        return None
+    if value in ("false", "0", "no", "off"):
+        return False
+    if value in ("true", "1", "yes", "on"):
+        return True
+    if value in OLLAMA_THINK_LEVELS:
+        return value
+    raise ValueError(
+        f"Invalid OPO_OLLAMA_THINK value {raw!r}. "
+        "Expected: false, true, low, medium, high, or auto (empty)."
+    )
+
+
+def parse_reasoning_effort(raw: str) -> str | None:
+    """Parse ``OPO_REASONING_EFFORT`` for OpenAI-compatible endpoints.
+
+    Args:
+        raw: Raw configuration string.
+
+    Returns:
+        Normalized lowercase effort string (``none``, ``minimal``, ``low``,
+        ``medium``, ``high``, ``xhigh``), or ``None`` if unset/empty.
+
+    Raises:
+        ValueError: If ``raw`` is not empty and not a supported effort level.
+    """
+    value = raw.strip().lower()
+    if not value:
+        return None
+    if value in REASONING_EFFORT_LEVELS:
+        return value
+    raise ValueError(
+        f"Invalid OPO_REASONING_EFFORT value {raw!r}. "
+        f"Expected empty or one of: {', '.join(sorted(REASONING_EFFORT_LEVELS))}."
+    )
+
+
+def parse_custom_headers(raw: str) -> dict[str, str]:
+    """Parse ``OPO_API_CUSTOM_HEADERS`` from a JSON object string.
+
+    Args:
+        raw: Raw configuration string; empty string yields an empty dict.
+
+    Returns:
+        Dictionary mapping header names to string values.
+
+    Raises:
+        ValueError: If ``raw`` is not valid JSON or does not decode to a
+            JSON object.
+    """
+    text = raw.strip()
+    if not text:
+        return {}
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"Invalid OPO_API_CUSTOM_HEADERS JSON: {exc.msg}"
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(  # noqa: TRY004
+            "OPO_API_CUSTOM_HEADERS must be a JSON object."
+        )
+    return {str(k): str(v) for k, v in parsed.items()}
+
+
+def validate_config_value(env_key: str, value: str) -> None:
+    """Validate a single configuration value before persisting it.
+
+    Args:
+        env_key: Qualified ``OPO_*`` configuration key.
+        value: Raw string value to validate.
+
+    Raises:
+        ValueError: If ``value`` is invalid for ``env_key``.
+    """
+    if env_key == "OPO_OLLAMA_THINK":
+        parse_ollama_think(value)
+    elif env_key == "OPO_REASONING_EFFORT":
+        parse_reasoning_effort(value)
+    elif env_key == "OPO_API_CUSTOM_HEADERS":
+        parse_custom_headers(value)
+    elif env_key == "OPO_TEMPERATURE":
+        try:
+            float(value)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid OPO_TEMPERATURE value {value!r}: expected a number."
+            ) from exc
+    elif env_key == "OPO_TIMEOUT":
+        try:
+            parsed = float(value)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid OPO_TIMEOUT value {value!r}: expected a positive number."
+            ) from exc
+        if parsed <= 0:
+            raise ValueError(
+                f"Invalid OPO_TIMEOUT value {value!r}: must be greater than 0."
+            )
+    elif env_key in ("OPO_TOKENS_MAX_INPUT", "OPO_TOKENS_MAX_OUTPUT"):
+        try:
+            parsed_int = int(value)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid {env_key} value {value!r}: expected a non-negative integer."
+            ) from exc
+        if parsed_int < 0:
+            raise ValueError(
+                f"Invalid {env_key} value {value!r}: must be >= 0."
+            )
+
+
+def _target_local_config_path() -> Path:
+    """Return the path where a repository-local ``.openpurr`` file lives.
+
+    Uses the git repository root when inside a git repo, otherwise falls
+    back to the current working directory.
+
+    Returns:
+        Absolute :class:`pathlib.Path` to ``.openpurr`` in the repo or cwd.
+    """
+    from openpurr.utils import git
+
+    try:
+        root = Path(git.get_repo_root())
+    except git.GitError:
+        root = Path.cwd()
+    return root / LOCAL_CONFIG_NAME
+
+
+def _find_local_config_path() -> Path | None:
+    """Locate an existing repository-local ``.openpurr`` file if distinct from global.
+
+    Returns:
+        Path to the local ``.openpurr`` file if it exists and is not the same
+        file as :data:`CONFIG_PATH`, otherwise ``None``.
+    """
+    candidate = _target_local_config_path()
+    if not candidate.is_file():
+        return None
+    try:
+        if candidate.resolve() == CONFIG_PATH.resolve():
+            return None
+    except OSError:
+        return None
+    return candidate
+
+
+def _load_file_config(path: Path) -> dict[str, str]:
+    """Load only the flat key-value pairs from a single config file.
+
+    Args:
+        path: Path to the config file.
+
+    Returns:
+        Parsed ``OPO_*`` key-value dict, or empty dict if file is absent.
+    """
+    if not path.exists():
+        return {}
+    flat_text, _ = _split_config_text(path.read_text())
+    return _parse_env(flat_text)
+
+
+def _load_file_prompts(path: Path) -> dict[str, str]:
+    """Load only the custom prompt overrides from a single config file.
+
+    Args:
+        path: Path to the config file.
+
+    Returns:
+        Mapping with optional ``"init"`` and ``"review"`` keys, or empty dict
+        if the file is absent or has no prompt section.
+    """
+    if not path.exists():
+        return {}
+    _, prompt_text = _split_config_text(path.read_text())
+    return _parse_prompts(prompt_text)
+
+
 def is_first_run() -> bool:
     """Check whether openpurr has been configured before.
 
+    Returns ``False`` if the global config exists, a local repository
+    ``.openpurr`` exists, or ``OPO_MODEL`` is supplied via environment
+    variables (supporting headless CI/CD runs).
+
     Returns:
-        True if the config file at :data:`CONFIG_PATH` does not exist,
-        False otherwise.
+        True if no configuration source is present, False otherwise.
     """
-    return not CONFIG_PATH.exists()
+    if CONFIG_PATH.exists():
+        return False
+    if _find_local_config_path() is not None:
+        return False
+    return not bool(os.environ.get("OPO_MODEL", "").strip())
 
 
 def _parse_env(text: str) -> dict[str, str]:
@@ -242,50 +474,94 @@ def _render_prompts(prompts: dict[str, str]) -> str:
     return "\n".join(parts).rstrip() + "\n"
 
 
-def write_config(data: dict[str, str]) -> None:
+def write_config(data: dict[str, str], path: Path | None = None) -> None:
     """Write config data to disk, preserving existing prompt overrides.
 
-    Reads current prompts via :func:`load_prompts` and re-appends them after
+    Reads current prompts from the target file and re-appends them after
     the flat ``KEY=value`` section.
 
     Args:
         data: Mapping of ``OPO_*`` keys to values to persist.
+        path: Target file path. Defaults to :data:`CONFIG_PATH`.
     """
+    target = path or CONFIG_PATH
     text = _render_env(data)
-    prompts = load_prompts()
+    prompts = _load_file_prompts(target)
     if prompts:
         text = text.rstrip("\n") + "\n\n" + _render_prompts(prompts)
-    CONFIG_PATH.write_text(text)
+    target.write_text(text)
 
 
-def load_config() -> dict[str, str]:
-    """Load config from disk with defaults.
+def load_config(
+    include_env: bool = True, include_local: bool = True
+) -> dict[str, str]:
+    """Load config with layered precedence.
+
+    Precedence (lowest to highest): :data:`DEFAULT_CONFIG`, global
+    ``~/.openpurr``, repository-local ``.openpurr``, and ``OPO_*`` process
+    environment variables.
 
     Args:
-        None.
+        include_env: When True, overlay ``OPO_*`` keys from ``os.environ``.
+        include_local: When True, overlay repository-local ``.openpurr``.
 
     Returns:
-        Dictionary merging :data:`DEFAULT_CONFIG` with any values found in
-        the flat part of the config file. Returns defaults unchanged if the
-        file does not exist.
+        Merged dictionary of ``OPO_*`` keys to string values.
     """
-    if not CONFIG_PATH.exists():
-        return dict(DEFAULT_CONFIG)
-    flat_text, _ = _split_config_text(CONFIG_PATH.read_text())
-    return {**DEFAULT_CONFIG, **_parse_env(flat_text)}
+    merged = dict(DEFAULT_CONFIG)
+    merged.update(_load_file_config(CONFIG_PATH))
+    if include_local:
+        local_path = _find_local_config_path()
+        if local_path is not None:
+            merged.update(_load_file_config(local_path))
+    if include_env:
+        for key in DEFAULT_CONFIG:
+            if key in os.environ:
+                merged[key] = os.environ[key]
+    return merged
 
 
-def load_prompts() -> dict[str, str]:
+def load_config_sources() -> dict[str, str]:
+    """Return the winning source layer for each configuration key.
+
+    Returns:
+        Mapping of ``OPO_*`` keys to one of ``"default"``, ``"global"``,
+        ``"local"``, or ``"env"``.
+    """
+    sources = {key: "default" for key in DEFAULT_CONFIG}
+    for key in _load_file_config(CONFIG_PATH):
+        if key in sources:
+            sources[key] = "global"
+    local_path = _find_local_config_path()
+    if local_path is not None:
+        for key in _load_file_config(local_path):
+            if key in sources:
+                sources[key] = "local"
+    for key in DEFAULT_CONFIG:
+        if key in os.environ:
+            sources[key] = "env"
+    return sources
+
+
+def load_prompts(include_local: bool = True) -> dict[str, str]:
     """Load custom system prompt overrides from disk.
+
+    Local repository prompts override global prompts per section key.
+
+    Args:
+        include_local: When True, overlay prompts from a repository-local
+            ``.openpurr`` file.
 
     Returns:
         Mapping with optional ``"init"`` and ``"review"`` keys. Empty dict
-        if the config file does not exist or has no delimited section.
+        if no config file exists or none has a delimited section.
     """
-    if not CONFIG_PATH.exists():
-        return {}
-    _, prompt_text = _split_config_text(CONFIG_PATH.read_text())
-    return _parse_prompts(prompt_text)
+    prompts = _load_file_prompts(CONFIG_PATH)
+    if include_local:
+        local_path = _find_local_config_path()
+        if local_path is not None:
+            prompts.update(_load_file_prompts(local_path))
+    return prompts
 
 
 def _resolve_key(key: str) -> str:
@@ -301,22 +577,36 @@ def _resolve_key(key: str) -> str:
     return SHORT_KEY_MAP.get(key, key)
 
 
-def set_config_value(key: str, value: str) -> None:
+def set_config_value(key: str, value: str, *, local: bool = False) -> Path:
     """Set a single config value and persist to disk.
+
+    Reads only the target file (never environment variables or other layers)
+    so transient overrides are never accidentally written to disk.
 
     Args:
         key: Short key (``"provider"``, ``"model"``, etc.) or ``"OPO_*"``.
         value: Value to store as a string.
+        local: When True, write to repository-local ``.openpurr`` instead of
+            global ``~/.openpurr``.
+
+    Returns:
+        Path to the config file that was updated.
 
     Raises:
-        ValueError: If ``key`` is not a known config key.
+        ValueError: If ``key`` is unknown or ``value`` fails validation.
     """
     env_key = _resolve_key(key)
     if env_key not in DEFAULT_CONFIG:
         raise ValueError(f"Unknown key {key!r}. Valid keys: {', '.join(SHORT_KEY_MAP)}")
-    data = load_config()
+    validate_config_value(env_key, value)
+    target = _target_local_config_path() if local else CONFIG_PATH
+    if local:
+        data = _load_file_config(target)
+    else:
+        data = {**DEFAULT_CONFIG, **_load_file_config(target)}
     data[env_key] = value
-    write_config(data)
+    write_config(data, path=target)
+    return target
 
 
 def get_config_value(key: str) -> Any:
@@ -352,6 +642,13 @@ class Config:
         llm_host: Base URL / host string.
         llm_temperature: Sampling temperature as float.
         llm_keep_alive: Ollama VRAM keep-alive string.
+        llm_ollama_think: Parsed Ollama ``think`` setting (bool, effort str, or None).
+        llm_reasoning_effort: OpenAI-compatible ``reasoning_effort`` level or None.
+        tokens_max_input: Approximate max input tokens (0 = unlimited).
+        tokens_max_output: Max output tokens (0 = provider default).
+        llm_timeout: HTTP request timeout in seconds.
+        llm_proxy: Optional HTTP/HTTPS/SOCKS proxy URL or None.
+        llm_custom_headers: Extra HTTP headers parsed from JSON.
         pr_default_base: Default base branch for PR diffs.
         llm_language: ISO 639-1 language code.
         pr_title_template: Template for the generated PR title.
@@ -414,6 +711,60 @@ class Config:
     def llm_keep_alive(self) -> str:
         """Ollama VRAM keep-alive duration string."""
         return self._data.get("OPO_KEEP_ALIVE", DEFAULT_CONFIG["OPO_KEEP_ALIVE"])
+
+    @property
+    def llm_ollama_think(self) -> bool | str | None:
+        """Parsed Ollama native ``think`` setting (bool, effort str, or None)."""
+        return parse_ollama_think(
+            self._data.get("OPO_OLLAMA_THINK", DEFAULT_CONFIG["OPO_OLLAMA_THINK"])
+        )
+
+    @property
+    def llm_reasoning_effort(self) -> str | None:
+        """OpenAI-compatible ``reasoning_effort`` value, or ``None`` if unset."""
+        return parse_reasoning_effort(
+            self._data.get(
+                "OPO_REASONING_EFFORT", DEFAULT_CONFIG["OPO_REASONING_EFFORT"]
+            )
+        )
+
+    @property
+    def tokens_max_input(self) -> int:
+        """Approximate max input tokens for diffs (0 = unlimited)."""
+        return int(
+            self._data.get(
+                "OPO_TOKENS_MAX_INPUT", DEFAULT_CONFIG["OPO_TOKENS_MAX_INPUT"]
+            )
+        )
+
+    @property
+    def tokens_max_output(self) -> int:
+        """Max output tokens for completions (0 = provider default)."""
+        return int(
+            self._data.get(
+                "OPO_TOKENS_MAX_OUTPUT", DEFAULT_CONFIG["OPO_TOKENS_MAX_OUTPUT"]
+            )
+        )
+
+    @property
+    def llm_timeout(self) -> float:
+        """HTTP request timeout in seconds."""
+        return float(self._data.get("OPO_TIMEOUT", DEFAULT_CONFIG["OPO_TIMEOUT"]))
+
+    @property
+    def llm_proxy(self) -> str | None:
+        """Optional proxy URL for LLM requests, or ``None`` if unset."""
+        proxy = self._data.get("OPO_PROXY", DEFAULT_CONFIG["OPO_PROXY"]).strip()
+        return proxy or None
+
+    @property
+    def llm_custom_headers(self) -> dict[str, str]:
+        """Extra HTTP headers parsed from ``OPO_API_CUSTOM_HEADERS``."""
+        return parse_custom_headers(
+            self._data.get(
+                "OPO_API_CUSTOM_HEADERS", DEFAULT_CONFIG["OPO_API_CUSTOM_HEADERS"]
+            )
+        )
 
     @property
     def pr_default_base(self) -> str:

@@ -230,3 +230,52 @@ class TestFindPrTemplates:
 
         with patch.object(g, "_run_git", return_value="a.py\nREADME.md\n"):
             assert g.find_pr_templates() == []
+
+
+class TestOpenpurrIgnore:
+    def test_matches_globs_dirs_and_anchored_paths(self):
+        from openpurr.utils.git import _is_excluded
+
+        patterns = [
+            "# comment",
+            "*.generated.ts",
+            "docs/generated/",
+            "/build/",
+            "**/*.snap",
+        ]
+        assert _is_excluded("src/api/client.generated.ts", patterns) is True
+        assert _is_excluded("docs/generated/index.html", patterns) is True
+        assert _is_excluded("pkg/docs/generated/a.md", patterns) is True
+        assert _is_excluded("build/output.js", patterns) is True
+        assert _is_excluded("src/build/helper.py", patterns) is False
+        assert _is_excluded("tests/__snapshots__/a.snap", patterns) is True
+        assert _is_excluded("src/main.py", patterns) is False
+
+    def test_load_ignore_patterns_combines_global_and_local(self, monkeypatch, tmp_path):
+        from openpurr.utils import git as g
+
+        global_ignore = tmp_path / "global.openpurrignore"
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        local_ignore = repo / ".openpurrignore"
+        global_ignore.write_text("# global\n*.log\n\n")
+        local_ignore.write_text("dist/\n*.generated.py\n")
+
+        monkeypatch.setattr(g, "GLOBAL_IGNORE_PATH", global_ignore)
+        patterns = g.load_ignore_patterns(repo_root=repo)
+        assert patterns == ["*.log", "dist/", "*.generated.py"]
+
+    def test_get_diff_applies_ignore_patterns(self):
+        def fake_run(args, **kwargs):
+            m = MagicMock()
+            m.stdout = (
+                "M\tsrc/app.py\nM\tdist/bundle.js\n"
+                if "--name-status" in args
+                else "diff"
+            )
+            return m
+
+        with patch("openpurr.utils.git.subprocess.run", side_effect=fake_run):
+            result = get_diff("main", ignore_patterns=["dist/"])
+
+        assert result.changed_files == ["src/app.py"]

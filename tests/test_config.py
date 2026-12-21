@@ -15,9 +15,14 @@ from openpurr.config import (
     is_first_run,
     language_name,
     load_config,
+    load_config_sources,
     load_prompts,
+    parse_custom_headers,
+    parse_ollama_think,
+    parse_reasoning_effort,
     resolve_base_url,
     set_config_value,
+    validate_config_value,
     write_config,
 )
 
@@ -393,3 +398,145 @@ class TestConfigClass:
         monkeypatch.setattr("openpurr.config.CONFIG_PATH", p)
         cfg = Config()
         assert cfg.llm_language == "es"
+
+
+# ─── thinking, reasoning, headers & validation ────────────────────────────────
+
+
+class TestParsersAndValidation:
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("false", False),
+            ("FALSE", False),
+            ("0", False),
+            ("off", False),
+            ("true", True),
+            ("1", True),
+            ("on", True),
+            ("low", "low"),
+            ("medium", "medium"),
+            ("HIGH", "high"),
+            ("", None),
+            ("auto", None),
+        ],
+    )
+    def test_parse_ollama_think(self, raw, expected):
+        assert parse_ollama_think(raw) == expected
+
+    def test_parse_ollama_think_invalid(self):
+        with pytest.raises(ValueError, match="OPO_OLLAMA_THINK"):
+            parse_ollama_think("turbo")
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("", None),
+            ("  ", None),
+            ("none", "none"),
+            ("minimal", "minimal"),
+            ("low", "low"),
+            ("medium", "medium"),
+            ("high", "high"),
+            ("XHIGH", "xhigh"),
+        ],
+    )
+    def test_parse_reasoning_effort(self, raw, expected):
+        assert parse_reasoning_effort(raw) == expected
+
+    def test_parse_reasoning_effort_invalid(self):
+        with pytest.raises(ValueError, match="OPO_REASONING_EFFORT"):
+            parse_reasoning_effort("ultra")
+
+    def test_parse_custom_headers(self):
+        assert parse_custom_headers("") == {}
+        assert parse_custom_headers('{"X-Org": "acme", "X-Num": 42}') == {
+            "X-Org": "acme",
+            "X-Num": "42",
+        }
+
+    def test_parse_custom_headers_invalid_json(self):
+        with pytest.raises(ValueError, match="OPO_API_CUSTOM_HEADERS"):
+            parse_custom_headers("{bad")
+
+    def test_parse_custom_headers_non_object(self):
+        with pytest.raises(ValueError, match="JSON object"):
+            parse_custom_headers('["a"]')
+
+    def test_validate_rejects_bad_numeric_values(self):
+        with pytest.raises(ValueError, match="OPO_TIMEOUT"):
+            validate_config_value("OPO_TIMEOUT", "0")
+        with pytest.raises(ValueError, match="OPO_TOKENS_MAX_INPUT"):
+            validate_config_value("OPO_TOKENS_MAX_INPUT", "-5")
+        with pytest.raises(ValueError, match="OPO_TEMPERATURE"):
+            validate_config_value("OPO_TEMPERATURE", "hot")
+
+
+# ─── layered config precedence (default < global < local < env) ───────────────
+
+
+class TestConfigPrecedence:
+    def test_env_overrides_local_overrides_global(self, monkeypatch, tmp_path):
+        global_cfg = tmp_path / "global.openpurr"
+        local_cfg = tmp_path / "repo" / ".openpurr"
+        local_cfg.parent.mkdir()
+        global_cfg.write_text("OPO_BASE=global-base\nOPO_LANGUAGE=fr\nOPO_MODEL=g-m\n")
+        local_cfg.write_text("OPO_BASE=local-base\nOPO_LANGUAGE=de\n")
+
+        monkeypatch.setattr("openpurr.config.CONFIG_PATH", global_cfg)
+        monkeypatch.setattr("openpurr.config._find_local_config_path", lambda: local_cfg)
+        monkeypatch.setenv("OPO_BASE", "env-base")
+
+        cfg = load_config()
+        assert cfg["OPO_BASE"] == "env-base"
+        assert cfg["OPO_LANGUAGE"] == "de"
+        assert cfg["OPO_MODEL"] == "g-m"
+
+        sources = load_config_sources()
+        assert sources["OPO_BASE"] == "env"
+        assert sources["OPO_LANGUAGE"] == "local"
+        assert sources["OPO_MODEL"] == "global"
+        assert sources["OPO_PROVIDER"] == "default"
+
+    def test_set_config_value_does_not_persist_env_vars(self, monkeypatch, tmp_path):
+        global_cfg = tmp_path / ".openpurr"
+        monkeypatch.setattr("openpurr.config.CONFIG_PATH", global_cfg)
+        monkeypatch.setattr("openpurr.config._find_local_config_path", lambda: None)
+        monkeypatch.setenv("OPO_API_KEY", "secret-from-ci-env")
+
+        set_config_value("base", "develop")
+        raw_text = global_cfg.read_text()
+        assert "secret-from-ci-env" not in raw_text
+        assert "OPO_BASE=develop" in raw_text
+
+    def test_set_config_value_local_writes_only_local_file(self, monkeypatch, tmp_path):
+        global_cfg = tmp_path / "global.openpurr"
+        local_cfg = tmp_path / "repo" / ".openpurr"
+        local_cfg.parent.mkdir()
+        monkeypatch.setattr("openpurr.config.CONFIG_PATH", global_cfg)
+        monkeypatch.setattr(
+            "openpurr.config._target_local_config_path", lambda: local_cfg
+        )
+
+        target = set_config_value("ollama_think", "true", local=True)
+        assert target == local_cfg
+        assert not global_cfg.exists()
+        assert local_cfg.read_text().strip() == "OPO_OLLAMA_THINK=true"
+
+    def test_is_first_run_false_when_env_model_set(self, monkeypatch, tmp_path):
+        monkeypatch.setattr("openpurr.config.CONFIG_PATH", tmp_path / "missing")
+        monkeypatch.setattr("openpurr.config._find_local_config_path", lambda: None)
+        monkeypatch.setenv("OPO_MODEL", "gpt-4o")
+        assert is_first_run() is False
+
+    def test_local_prompts_override_global_prompts(self, monkeypatch, tmp_path):
+        global_cfg = tmp_path / "global.openpurr"
+        local_cfg = tmp_path / "repo" / ".openpurr"
+        local_cfg.parent.mkdir()
+        global_cfg.write_text(
+            "OPO_PROVIDER=ollama\n---\nINIT PROMPT:\nGlobal init\n\nREVIEW PROMPT:\nGlobal review\n"
+        )
+        local_cfg.write_text("OPO_BASE=dev\n---\nINIT PROMPT:\nLocal init\n")
+        monkeypatch.setattr("openpurr.config.CONFIG_PATH", global_cfg)
+        monkeypatch.setattr("openpurr.config._find_local_config_path", lambda: local_cfg)
+        assert load_prompts() == {"init": "Local init", "review": "Global review"}
