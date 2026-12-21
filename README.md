@@ -49,6 +49,9 @@ opo --base develop
 # Summarise changes made since the last N commits (for reviewers)
 opo review
 opo review --commits 3
+
+# Show installed version
+opo --version
 ```
 
 ## Example output
@@ -59,12 +62,15 @@ with the default system prompt, no custom overrides. This is [PR #11](https://gi
 > **feat(config): add support for custom system prompt overrides**
 >
 > ## 📝 Summary
+>
 > Introduced a mechanism to override default system prompts via the configuration file. Users can now define custom `INIT PROMPT:` and `REVIEW PROMPT:` sections to tailor LLM behavior for PR generation and reviews.
 >
 > ## 🛠 Type of Change
+>
 > - New feature
 >
 > ## 🔍 Key Changes
+>
 > - Implemented a new configuration parsing logic that uses a `---` delimiter to separate key-value pairs from free-text prompt sections.
 > - Added support for `INIT PROMPT:` and `REVIEW PROMPT:` headers to override default system prompts.
 > - Updated `Config` class to load and expose custom prompt overrides.
@@ -73,6 +79,7 @@ with the default system prompt, no custom overrides. This is [PR #11](https://gi
 > - Updated `README.md` with new installation instructions and documentation for custom prompts.
 >
 > ## 🧪 How Has This Been Tested?
+>
 > - Extensive unit tests in `tests/test_config.py` covering delimiter splitting, prompt parsing, and configuration preservation.
 > - Functional tests in `tests/test_pr.py` verifying that custom prompts are correctly passed to the LLM provider.
 
@@ -81,6 +88,12 @@ Want a different tone or format? See [Custom system prompts](#custom-system-prom
 ## Configuration
 
 Settings are stored in `~/.openpurr` as flat `OPO_KEY=value` lines — no sections, no quoting:
+Settings are stored as flat `OPO_KEY=value` lines — no sections, no quoting — and resolved in layered order (highest wins):
+
+1. Process environment variables (`OPO_*`, e.g. `OPO_MODEL=qwen3 opo`)
+2. Repository-local `.openpurr` (in the git repo root)
+3. Global `~/.openpurr`
+4. Built-in defaults
 
 ```text
 OPO_PROVIDER=ollama
@@ -89,24 +102,32 @@ OPO_API_KEY=
 OPO_HOST=http://localhost:11434
 OPO_TEMPERATURE=0.0
 OPO_KEEP_ALIVE=5m
+OPO_OLLAMA_THINK=false
 OPO_BASE=main
 OPO_LANGUAGE=en
 ```
 
 Use the `config` subcommand to inspect and update values without editing the file directly.
+Use the `config` subcommand to inspect and update values without editing the file directly. `opo config set` accepts both `key value` and `KEY=VALUE` syntax, validates values upfront, and supports `--local` to write to the repository's `.openpurr` instead of `~/.openpurr`.
 
 ```bash
 # Show all keys with descriptions and current values
+# Show all keys with descriptions, current values, and active source (default/global/local/env)
 opo config describe
 
 # Read a single value
 opo config get model
 
 # Update a value
+# Update a value (both styles work)
 opo config set provider ollama
 opo config set model gemma4:26b
+opo config set OPO_OLLAMA_THINK=false
 opo config set api_key sk-...
 opo config set keep_alive 0s
+
+# Write a repo-specific override to <repo-root>/.openpurr
+opo config set --local base develop
 ```
 
 ### Custom system prompts
@@ -147,17 +168,73 @@ you're in full control, so specify the language directly in the prompt text if y
 | Key | Env var | Default | Description |
 | --- | ------- | ------- | ----------- |
 | `provider` | `OPO_PROVIDER` | `ollama` | `ollama` · `openai` · `anthropic` · `gemini` · `openrouter` · `deepseek` · `llamacpp` · `mlx` |
-| `model` | `OPO_MODEL` | _(empty)_ | Model name — set via `opo setup` or `opo config set model <name>` |
-| `api_key` | `OPO_API_KEY` | _(empty)_ | API key for cloud providers |
+| `model` | `OPO_MODEL` | *(empty)* | Model name — set via `opo setup` or `opo config set model <name>` |
+| `api_key` | `OPO_API_KEY` | *(empty)* | API key for cloud providers |
 | `host` | `OPO_HOST` | `http://localhost:11434` | Base URL — Ollama default; set to a custom endpoint when needed |
 | `temperature` | `OPO_TEMPERATURE` | `0.0` | Sampling temperature (`0.0` = deterministic) |
 | `keep_alive` | `OPO_KEEP_ALIVE` | `5m` | Ollama VRAM keep-alive (`0s` = unload immediately, `5m` = keep warm) |
+| `ollama_think` | `OPO_OLLAMA_THINK` | `false` | Ollama native `/api/generate` `think` mode: `false` · `true` · `low` · `medium` · `high` · `auto` (empty = omit) |
+| `reasoning_effort` | `OPO_REASONING_EFFORT` | *(empty)* | OpenAI-compatible `reasoning_effort` (incl. Ollama `/v1`): empty (omit) · `none` · `minimal` · `low` · `medium` · `high` · `xhigh` |
+| `tokens_max_input` | `OPO_TOKENS_MAX_INPUT` | `0` | Approximate max input tokens for diffs (`0` = unlimited; truncates with warning when exceeded) |
+| `tokens_max_output` | `OPO_TOKENS_MAX_OUTPUT` | `0` | Max output tokens (`0` = provider default) |
+| `timeout` | `OPO_TIMEOUT` | `300` | HTTP request timeout in seconds (`> 0`) |
+| `proxy` | `OPO_PROXY` | *(empty)* | Optional HTTP/HTTPS/SOCKS proxy URL for LLM API requests |
+| `api_custom_headers` | `OPO_API_CUSTOM_HEADERS` | *(empty)* | Optional JSON object of extra HTTP headers (e.g. `{"X-Org": "acme"}`) |
 | `base` | `OPO_BASE` | `main` | Default base branch to diff against |
 | `language` | `OPO_LANGUAGE` | `en` | Output language for generated PR text (ISO 639-1 code, e.g. `es`, `fr`, `de`, `ja`, `zh`) |
 | `title_template` | `OPO_TITLE_TEMPLATE` | `$title` | Template for the PR title; `$title` is replaced by the generated title (e.g. `[PROJ-1] $title`) |
 | `pr_template` | `OPO_PR_TEMPLATE` | `auto` | Repo PR template for the description: `auto` (detect), `off` (built-in structure) or a path to a template file |
 
 There's no hardcoded default model: `opo setup` always has you pick one (from a live-fetched list, or typed manually), and `opo`/`opo review` will error out with a pointer back to `opo setup` if `model` is ever left blank (e.g. after hand-editing the file).
+
+### Thinking & reasoning control
+
+Reasoning-capable models can spend extra time/tokens thinking before answering. You can control this per endpoint:
+
+- **Native Ollama (`OPO_PROVIDER=ollama`):** set `OPO_OLLAMA_THINK` (default `false`) to `false`, `true`, `low`, `medium`, `high`, or `auto` (empty omits the `think` field so Ollama uses the model default):
+
+  ```bash
+  opo config set OPO_OLLAMA_THINK=true
+  # Or override for a single run:
+  OPO_OLLAMA_THINK=low opo
+  ```
+
+- **OpenAI-compatible endpoints (OpenAI, Ollama `/v1`, Gemini, OpenRouter, DeepSeek, llama.cpp, MLX):** set `OPO_REASONING_EFFORT` to `none`, `minimal`, `low`, `medium`, `high`, or `xhigh` (empty omits the field). If a model rejects `reasoning_effort`, `openpurr` automatically retries without it:
+
+  ```bash
+  # Example: Ollama's OpenAI-compatible /v1 endpoint with thinking disabled
+  OPO_PROVIDER=openai OPO_HOST=http://localhost:11434/v1 OPO_REASONING_EFFORT=none opo
+  ```
+
+### Ignoring files (`.openpurrignore`)
+
+Lockfiles, `.min.js`, `.svg`, and `.map` files are excluded from diffs by default. To exclude additional noisy files (generated code, snapshots, build artifacts), add gitignore-style patterns to a repository-local `.openpurrignore` and/or a global `~/.openpurrignore`:
+
+```text
+# .openpurrignore
+dist/
+docs/generated/
+*.generated.ts
+**/*.snap
+/build/
+```
+
+### Token limits, proxies & custom headers
+
+For large PRs or local models with smaller context windows, cap input/output token budgets:
+
+```bash
+opo config set OPO_TOKENS_MAX_INPUT=16000
+opo config set OPO_TOKENS_MAX_OUTPUT=1024
+```
+
+When `OPO_TOKENS_MAX_INPUT` is exceeded, `openpurr` truncates the diff cleanly at a line boundary and prints a warning. For corporate networks or custom gateways, configure `OPO_TIMEOUT`, `OPO_PROXY`, and `OPO_API_CUSTOM_HEADERS`:
+
+```bash
+opo config set timeout 120
+opo config set proxy http://proxy.corp.local:8080
+opo config set api_custom_headers '{"X-Gateway-Key": "secret"}'
+```
 
 ### Example: switch to Google Gemini (free tier)
 
